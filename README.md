@@ -1,14 +1,15 @@
 # 交互式 AIGC 场景 AIGC Demo
 
 此 Demo 为简化版本, 如您有 1.5.x 版本 UI 的诉求, 可切换至 1.5.1 分支。
-首次运行需要填写根目录 `.env.local` 中的凭证，并配置 `server/scenes/*.json`。
+首次运行需要填写根目录 `.env.local` 中的凭证，并配置 `server-python/scenes/*.json`。
 
 项目代码分为两个并列子项目：
 
 - `web/`：CRA 前端。
-- `server/`：Koa 本地开发服务。
+- `server-python/`：Python FastAPI 服务，负责 RTC Token、场景会话和 VoiceChat OpenAPI 调用。
+- `server/`：保留的上游 Koa 实现与兼容参考。
 
-根目录 `package.json` 只负责编排并同时启动两个子项目。
+根目录 `package.json` 负责编排 Python 后端和 Web 前端。
 
 ## 简介
 
@@ -18,7 +19,7 @@
 
 ## 【必看】环境准备
 
-**Node.js 22，Yarn 1.22.22。**
+**Python 3.11+、Node.js 22、Yarn 1.22.22。**
 
 ### 1. 运行环境
 
@@ -26,7 +27,7 @@
 
 ### 2. 场景配置
 
-`server/scenes/*.json`
+`server-python/scenes/*.json`
 
 您可以自定义具体场景，并按模板填充 `SceneConfig` 和 `VoiceChat`。
 
@@ -47,29 +48,31 @@
 ### 1. 安装依赖并准备配置
 
 首次运行时复制示例文件；已有 `.env.local` 时保留原文件，仅补充所需字段。
+以下示例以 Windows PowerShell 为例，其他系统使用对应虚拟环境激活路径。
 
 ```shell
 cp -n .env.example .env.local
 cp -n web/.env.example web/.env.local
+python -m venv server-python/.venv
+server-python/.venv/Scripts/pip install -e server-python
 yarn install --frozen-lockfile
 yarn --cwd web install --frozen-lockfile
-yarn --cwd server install --frozen-lockfile
 ```
 
 ### 2. 填写凭证和场景
 
 在根目录 `.env.local` 中填写 `RTC_APP_ID`、`RTC_APP_KEY`、
 `VOLCENGINE_ACCESS_KEY_ID` 和 `VOLCENGINE_SECRET_ACCESS_KEY`，
-服务端使用 AK/SK 签名调用 VoiceChat OpenAPI。缺少任一必填凭证时，服务端无法启动。
+Python 服务端使用 AK/SK 签名调用 VoiceChat OpenAPI。缺少任一必填凭证时，服务端无法启动。
 
-编辑 `server/scenes/default.json`，按需填写 `VoiceChat.Config` 和 `VoiceChat.AgentConfig`。
+编辑 `server-python/scenes/default.json`，按需填写 `VoiceChat.Config` 和 `VoiceChat.AgentConfig`。
 `VoiceChat.AgentConfig.UserId` 必须填写，
 作为智能体的 RTC 用户标识；`SceneConfig.name` 和 `icon` 用于前端展示。
 新增场景时复制 JSON 并使用不同文件名，文件名（不含 `.json`）即 SceneID。
 密钥、Token 等 secret 只放在 `.env.local`，场景 JSON 通过 `${ENV_NAME}` 引用。
 
 OpenAPI 使用 `2025-06-01` 版本，接口地址、签名 region 和 service 在
-`server/app.js` 中统一定义，无需填写环境变量。升级接口时需同时核对场景字段。
+`server-python/rtc_server/openapi.py` 中统一定义，无需填写环境变量。升级接口时需同时核对场景字段。
 `RTC_BUSINESS_ID` 为可选环境变量，同时传给 RTC SDK 和 VoiceChat，不填则不设置。
 
 服务端会为每个页面 session 分配独立的 SessionID、RoomId、UserId、
@@ -93,32 +96,45 @@ yarn dev
 修改场景后重启服务端并刷新页面，以获取新的场景和 SessionID。
 服务端重启后旧 SessionID 失效，也需要刷新页面。
 
+### Python 客服与 MCP 集群
+
+默认 `default` 场景通过 `CustomLLM` 请求 Python `/voice-chat/completions`，由服务端检索授权的客服知识工作区，再经共享模型网关生成语音回复。`ark-reference` 场景保留火山方舟直连配置，供对照或临时回退。
+
+在 RTC 服务端 `.env.local` 中设置：
+
+- `RTC_CUSTOM_LLM_URL`：部署后公开可访问的 HTTPS 地址，路径为 `/voice-chat/completions`。
+- `RTC_CUSTOM_LLM_TOKEN`：至少 32 个随机字符。场景配置通过 `LLMConfig.ExtraHeader` 把它作为 Bearer Token 发给 Python 回调。
+- `MCP_GATEWAY_URL`：共享 MCP REST 桥接网关的服务端地址。
+- `MCP_VOICE_AGENT_API_KEY`：绑定到 P02 语音客服项目身份的网关 API Key。
+- `MCP_VOICE_WORKSPACE_IDS`：JSON 数组，只列客服服务身份获准读取的知识工作区。
+
+对应 MCP 项目身份至少需要 `rag:search` 和 `llm:complete` scope，并将同一批工作区列入 `knowledge_workspace_ids`。网关会再次校验项目工作区授权，P02 RAG 服务也会核对其后端服务账号的工作区权限。RTC 自定义 LLM 服务必须部署在 HTTPS 公网域名，且应在 8.5 秒内返回首个 SSE 事件；本机 HTTP 地址不能直接供 RTC 云服务调用。
+
 ### 4. 单独启动、测试和构建
 
 ```shell
 # 分别在两个终端运行
-yarn --cwd server dev
+python -m uvicorn rtc_server.app:app --app-dir server-python --host 127.0.0.1 --port 3001 --reload
 yarn --cwd web start
 
 # 自动化测试
-yarn --cwd server test
+yarn --cwd server test # 上游 Koa 参考实现回归
 yarn --cwd web test --runInBand
 
 # 前端生产构建，产物位于 web/build/
 yarn --cwd web build
 ```
 
-前端构建不包含 Koa 服务；页面运行时仍需访问服务端。
+前端构建不包含 Python 服务；页面运行时仍需访问 FastAPI 服务。根目录 `yarn dev` 会启动 Python 后端与 Web 前端。
 如需修改服务端端口，在根目录 `.env.local` 中修改 `PORT`，并同步更新
 `web/.env.local` 的 `REACT_APP_AIGC_PROXY_HOST`。服务端 `HOST` 默认仅监听本机。
-前端端口可在 `web/.env.local` 中设置 `PORT`；避免在运行 `yarn dev` 的 shell 中统一设置
-`PORT`，否则前后端会继承同一个端口。
+前端端口可在 `web/.env.local` 中设置 `PORT`。
 
 ### 常见问题
 
 | 问题                                                                                                                          | 解决方案                                                                                                                                                                                                                                                                                                                                     |
 | :---------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 如何使用第三方模型、Coze Bot                                                                                                  | 在 `server/scenes/` 下的 JSON 填写对应模型参数，并把第三方 secret 放进 `.env.local` 后通过 `${ENV_NAME}` 引用。                                                                                                                                                                                                                              |
+| 如何使用第三方模型、Coze Bot                                                                                                  | 在 `server-python/scenes/` 下的 JSON 填写对应模型参数，并把第三方 secret 放进 `.env.local` 后通过 `${ENV_NAME}` 引用。                                                                                                                                                                                                                              |
 | **启动后对话无反馈，或一直停留在“AI 准备中”“数字人准备中”** | 检查页面错误和服务端日志，按 [VoiceChat 参数说明](https://docs.volcengine.com/docs/6348/2123348) 核对字段大小写、类型及配置值。数字人场景还需检查数字人 AppId、Token 和并发限制。 |
 | **浏览器报了 `token_error` 错误** | 检查根目录 `.env.local` 中 RTC_APP_ID 与 RTC_APP_KEY 是否属于同一应用；Token 由服务端生成，不需要手填。修改凭证后重启服务端并刷新页面；页面长时间未刷新时也应重新获取 Token。 |
 | **StartVoiceChat 提示任务已启动** | 正常页面流程会合并同一 session 的重复启动请求。若自行修改了请求逻辑，检查是否重复调用云端接口，并使用对应的 AppId、RoomId、TaskId 停止原任务后再启动；不要通过在场景 JSON 中修改 RoomId 或 TaskId 排查，它们由服务端生成。 |

@@ -2,7 +2,8 @@
   "name": "rtc-aigc-demo",
   "private": true,
   "scripts": {
-    "dev": "concurrently -k -n server,web \"yarn --cwd server dev\" \"yarn --cwd web start\""
+    "dev": "concurrently -k -n server,web \"python -m uvicorn rtc_server.app:app --app-dir server-python --host 127.0.0.1 --port 3001 --reload\" \"yarn --cwd web start\"",
+    "server:python": "python -m uvicorn rtc_server.app:app --app-dir server-python --host 127.0.0.1 --port 3001"
   },
   "devDependencies": {
     "concurrently": "^9.2.1"

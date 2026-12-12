@@ -2,22 +2,22 @@
 
 ## Project Structure & Module Organization
 
-This Yarn 1 repository contains two sibling applications. `web/` is a CRA/CRACO React frontend; application code lives in `web/src/`, static assets in `web/public/`, and component styles beside components as `index.module.less`. `server/` is a Koa service that creates RTC sessions and proxies the allowlisted VoiceChat actions. Add AIGC definitions under `server/scenes/<scene-id>.json`, using `default.json` as the schema example. Root scripts in `package.json` orchestrate the applications; generated `build/`, `web/build/`, coverage, and log directories should not be edited or committed.
+This repository contains a CRA/CRACO React frontend and a Python FastAPI RTC backend. `web/` application code lives in `web/src/`, static assets in `web/public/`, and component styles beside components as `index.module.less`. `server-python/rtc_server/` owns RTC session and allowlisted VoiceChat API behavior. Add AIGC definitions under `server-python/scenes/<scene-id>.json`, using `default.json` as the schema example. `server/` preserves the upstream Koa source for reference and its original regression tests. Root scripts in `package.json` start the Python backend and web frontend; generated `build/`, `web/build/`, coverage, virtual environments, bytecode and log directories should not be committed.
 
 ## Build, Test, and Development Commands
 
-- `yarn install --frozen-lockfile`, then the same command with `--cwd web` and `--cwd server`, installs all three lockfile-pinned dependency sets.
-- With AK/SK configured in `.env.local`, `yarn dev` starts the server and web app together.
+- Install the backend with `python -m venv server-python/.venv` and `server-python/.venv/Scripts/pip install -e server-python` on Windows. Install web dependencies with `yarn install --frozen-lockfile` and `yarn --cwd web install --frozen-lockfile`.
+- With RTC credentials configured in `.env.local`, `yarn dev` starts the Python server and web app together.
 - `yarn --cwd web build` creates the production frontend bundle.
 - `yarn --cwd web eslint`, `stylelint`, and `prettier` apply frontend checks and fixes; review their rewrites before committing.
 
 ## Coding Style & Naming Conventions
 
-Frontend TypeScript is strict. Follow `web/.prettierrc`: two spaces, single quotes, semicolons, 100-column lines, and ES5 trailing commas. Use PascalCase for React component directories/types, camelCase for functions and variables, `use...` for hooks, and `UPPER_SNAKE_CASE` for constants. Keep `.tsx` and its `.module.less` file together. Server code uses CommonJS and the existing two-space, semicolon-terminated style. Keep scene keys and OpenAPI field casing unchanged.
+Frontend TypeScript is strict. Follow `web/.prettierrc`: two spaces, single quotes, semicolons, 100-column lines, and ES5 trailing commas. Use PascalCase for React component directories/types, camelCase for functions and variables, `use...` for hooks, and `UPPER_SNAKE_CASE` for constants. Keep `.tsx` and its `.module.less` file together. Python server code uses four-space indentation and type annotations at service boundaries. Keep scene keys and OpenAPI field casing unchanged.
 
 ## Testing Guidelines
 
-Run `yarn --cwd server test` for the built-in `node:test` suite and `yarn --cwd web test` for Jest through CRACO. Name tests `*.test.js` or `*.test.ts` and colocate them with the behavior they cover. Add regression coverage for changed session isolation, proxy validation, API-client, or Redux-state behavior. No numeric coverage threshold is configured.
+The Python backend is the runtime service. Run `python -m compileall -q server-python/rtc_server` for syntax validation and verify session isolation, proxy validation, RTC signatures, and SSE behavior with local adapters before release. `yarn --cwd server test` runs the preserved upstream Koa reference suite; `yarn --cwd web test` runs Jest through CRACO. Name frontend tests `*.test.ts` and colocate them with the behavior they cover. No numeric coverage threshold is configured.
 
 ## Commit & Pull Request Guidelines
 
