@@ -14,6 +14,14 @@ RTC_SERVICE = "rtc"
 RTC_API_VERSION = "2025-06-01"
 
 
+class VoiceChatOpenAPIError(RuntimeError):
+    def __init__(self, status_code: int, code: str, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code[:128]
+        self.message = message[:500]
+
+
 def _hmac(key: bytes, value: str) -> bytes:
     return hmac.new(key, value.encode("utf-8"), hashlib.sha256).digest()
 
@@ -67,8 +75,20 @@ async def invoke_voice_chat(action: str, body: dict,
     params = {"Action": action, "Version": RTC_API_VERSION}
     async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=min(timeout, 10))) as client:
         response = await client.post(RTC_ENDPOINT, params=params, content=encoded_body, headers=headers)
-        response.raise_for_status()
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError:
+            if response.status_code >= 400:
+                payload = {}
+            else:
+                raise VoiceChatOpenAPIError(502, "InvalidResponse", "Volcengine returned invalid JSON")
+        if response.status_code >= 400:
+            metadata = payload.get("ResponseMetadata") if isinstance(payload, dict) else None
+            error = metadata.get("Error") if isinstance(metadata, dict) else None
+            error = error or (payload.get("Error") if isinstance(payload, dict) else None)
+            code = str(error.get("Code") or f"HTTP_{response.status_code}") if isinstance(error, dict) else f"HTTP_{response.status_code}"
+            message = str(error.get("Message") or "Volcengine VoiceChat request failed") if isinstance(error, dict) else "Volcengine VoiceChat request failed"
+            raise VoiceChatOpenAPIError(response.status_code, code, message)
     if not isinstance(payload, dict):
-        raise ValueError("RTC OpenAPI returned a non-object response")
+        raise VoiceChatOpenAPIError(502, "InvalidResponse", "Volcengine returned a non-object response")
     return payload

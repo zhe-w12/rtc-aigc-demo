@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import asyncio
+from contextlib import asynccontextmanager
 import hmac
 import json
 import logging
 import os
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,13 +16,13 @@ from urllib.parse import urlsplit
 from urllib.parse import parse_qs
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 import httpx
 
-from rtc_server.mcp_agent import stream_voice_reply
-from rtc_server.openapi import invoke_voice_chat
+from rtc_server.mcp_agent import MCPQuotaExceeded, stream_voice_reply
+from rtc_server.openapi import VoiceChatOpenAPIError, invoke_voice_chat
 from rtc_server.token import create_rtc_token
 
 
@@ -62,6 +63,7 @@ class RuntimeSession:
     session_id: str
     scenes: dict[str, RuntimeScene]
     active_scene_id: str | None = None
+    last_access_at: float = field(default_factory=time.monotonic)
 
 
 def load_runtime_config() -> RuntimeConfig:
@@ -214,19 +216,68 @@ def create_app(*, config: RuntimeConfig | None = None,
                scene_definitions: dict[str, dict[str, Any]] | None = None,
                scene_dir: Path | None = None,
                invoke=None) -> FastAPI:
-    config = config or load_runtime_config()
     scene_definitions = scene_definitions or _read_scene_definitions(
         scene_dir or ROOT_DIR / "server-python" / "scenes"
     )
-    invoke = invoke or (lambda action, body: invoke_voice_chat(
-        action, body, config.access_key_id, config.secret_access_key
-    ))
     sessions: dict[str, RuntimeSession] = {}
-    app = FastAPI(title="RTC AIGC Demo Python Server", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        active_config = app.state.runtime_config
+        if active_config is None:
+            return
+        active = [(session, runtime) for session in sessions.values()
+                  for runtime in session.scenes.values() if runtime.active]
+        await asyncio.gather(*(
+            _stop_session_scene(session, runtime, active_config, invoke_action)
+            for session, runtime in active
+        ), return_exceptions=True)
+
+    app = FastAPI(title="RTC AIGC Demo Python Server", version="0.1.0", lifespan=lifespan)
     app.state.sessions = sessions
+    app.state.runtime_config = config
+    app.state.max_sessions = max(1, int(os.getenv("RTC_MAX_SESSIONS", "1000")))
+    app.state.session_ttl_seconds = max(60, int(os.getenv("RTC_SESSION_TTL_SECONDS", "1800")))
+    app.state.voice_chat_invoke = invoke
+    cors_origins = (list(config.cors_origins) if config is not None else [
+        item.strip() for item in os.getenv("CORS_ORIGINS", "*").split(",") if item.strip()
+    ])
+
+    def runtime_config() -> RuntimeConfig:
+        if app.state.runtime_config is None:
+            app.state.runtime_config = load_runtime_config()
+        return app.state.runtime_config
+
+    async def invoke_action(action: str, body: dict[str, Any]):
+        configured_invoke = app.state.voice_chat_invoke
+        if configured_invoke is not None:
+            return await configured_invoke(action, body)
+        active_config = runtime_config()
+        return await invoke_voice_chat(
+            action, body, active_config.access_key_id, active_config.secret_access_key,
+        )
+
+    def prune_sessions(now: float | None = None) -> None:
+        current = now if now is not None else time.monotonic()
+        ttl = app.state.session_ttl_seconds
+        inactive = [session for session in sessions.values()
+                    if session.active_scene_id is None
+                    and current - session.last_access_at >= ttl]
+        for session in inactive:
+            sessions.pop(session.session_id, None)
+        overflow = len(sessions) - app.state.max_sessions + 1
+        if overflow > 0:
+            evictable = sorted(
+                (session for session in sessions.values() if session.active_scene_id is None),
+                key=lambda session: session.last_access_at,
+            )
+            for session in evictable[:overflow]:
+                sessions.pop(session.session_id, None)
+            if len(sessions) >= app.state.max_sessions:
+                raise HTTPException(status_code=503, detail="RTC session capacity is full")
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=list(config.cors_origins),
+        allow_origins=cors_origins,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type"],
     )
@@ -237,7 +288,8 @@ def create_app(*, config: RuntimeConfig | None = None,
 
     @app.post("/getScenes")
     async def get_scenes():
-        session = _new_session(scene_definitions, config)
+        prune_sessions()
+        session = _new_session(scene_definitions, runtime_config())
         sessions[session.session_id] = session
         return {
             "ResponseMetadata": {"Action": "getScenes"},
@@ -278,8 +330,10 @@ def create_app(*, config: RuntimeConfig | None = None,
                 "Action": action, "Error": {"Code": "-1", "Message": "SceneID 不存在"}
             }}
         if action == "StartVoiceChat":
-            return await _start_session_scene(session, runtime, config, invoke)
-        return await _stop_session_scene(session, runtime, config, invoke)
+            session.last_access_at = time.monotonic()
+            return await _start_session_scene(session, runtime, runtime_config(), invoke_action)
+        session.last_access_at = time.monotonic()
+        return await _stop_session_scene(session, runtime, runtime_config(), invoke_action)
 
     @app.post("/voice-chat/completions")
     async def voice_chat_completions(request: Request):
@@ -300,6 +354,10 @@ def create_app(*, config: RuntimeConfig | None = None,
             return JSONResponse({"Error": {
                 "Code": "EmptyResponse", "Message": "Voice agent returned no response"
             }}, status_code=502)
+        except MCPQuotaExceeded:
+            return JSONResponse({"Error": {
+                "Code": "QuotaExceeded", "Message": "客服服务繁忙，请稍后再试。"
+            }}, status_code=429)
         except (ValueError, RuntimeError, json.JSONDecodeError) as error:
             logger.warning("RTC custom LLM request rejected (%s)", type(error).__name__)
             return JSONResponse({"Error": {
@@ -325,15 +383,6 @@ def create_app(*, config: RuntimeConfig | None = None,
         return StreamingResponse(stream_response(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
-    @app.on_event("shutdown")
-    async def stop_active_agents():
-        active = [(session, runtime) for session in sessions.values()
-                  for runtime in session.scenes.values() if runtime.active]
-        await asyncio.gather(*(
-            _stop_session_scene(session, runtime, config, invoke)
-            for session, runtime in active
-        ), return_exceptions=True)
-
     return app
 
 
@@ -358,6 +407,10 @@ async def _start_session_scene(session: RuntimeSession, runtime: RuntimeScene,
         except Exception as error:
             session.active_scene_id = None
             logger.warning("RTC StartVoiceChat failed (%s)", type(error).__name__)
+            if isinstance(error, VoiceChatOpenAPIError):
+                return {"ResponseMetadata": {"Action": "StartVoiceChat", "Error": {
+                    "Code": error.code, "Message": error.message,
+                }}}
             return {"ResponseMetadata": {
                 "Action": "StartVoiceChat", "Error": {"Code": "-1", "Message": "RTC 呼叫启动失败"}
             }}
@@ -379,6 +432,10 @@ async def _stop_session_scene(session: RuntimeSession, runtime: RuntimeScene,
             return response
         except Exception as error:
             logger.warning("RTC StopVoiceChat failed (%s)", type(error).__name__)
+            if isinstance(error, VoiceChatOpenAPIError):
+                return {"ResponseMetadata": {"Action": "StopVoiceChat", "Error": {
+                    "Code": error.code, "Message": error.message,
+                }}}
             return {"ResponseMetadata": {
                 "Action": "StopVoiceChat", "Error": {"Code": "-1", "Message": "RTC 呼叫停止失败"}
             }}

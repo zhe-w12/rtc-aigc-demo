@@ -108,7 +108,7 @@ yarn dev
 - `MCP_VOICE_AGENT_API_KEY`：绑定到 P02 语音客服项目身份的网关 API Key。
 - `MCP_VOICE_WORKSPACE_IDS`：JSON 数组，只列客服服务身份获准读取的知识工作区。
 
-对应 MCP 项目身份至少需要 `rag:search` 和 `llm:complete` scope，并将同一批工作区列入 `knowledge_workspace_ids`。网关会再次校验项目工作区授权，P02 RAG 服务也会核对其后端服务账号的工作区权限。RTC 自定义 LLM 服务必须部署在 HTTPS 公网域名，且应在 8.5 秒内返回首个 SSE 事件；本机 HTTP 地址不能直接供 RTC 云服务调用。
+对应 MCP 项目身份至少需要 `rag:search`、`llm:complete` 和 `prompt:customer_service:read` scope，并将同一批工作区列入 `knowledge_workspace_ids`。客服系统通过 Prompt 中心读取实时生效的客服模板。网关会再次校验项目工作区授权，P02 RAG 服务也会核对其后端服务账号的工作区权限。RTC 自定义 LLM 服务必须部署在 HTTPS 公网域名，且应在 8.5 秒内返回首个 SSE 事件；本机 HTTP 地址不能直接供 RTC 云服务调用。
 
 ### 4. 单独启动、测试和构建
 
