@@ -39,6 +39,27 @@ def _redact_personal_data(text: str) -> str:
     text = _CN_MOBILE.sub("[手机号已隐藏]", text)
     return _CN_ID.sub("[证件号已隐藏]", text)
 
+
+def _knowledge_context_for_prompt(knowledge: Any) -> dict[str, Any]:
+    """Keep answer evidence while withholding internal retrieval identifiers from the model prompt."""
+    rows = knowledge.get("evidence") if isinstance(knowledge, dict) else None
+    evidence = []
+    for row in (rows if isinstance(rows, list) else []):
+        if not isinstance(row, dict) or not isinstance(row.get("text"), str) or not row["text"].strip():
+            continue
+        item: dict[str, Any] = {"text": _redact_personal_data(row["text"])}
+        score = row.get("score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            item["score"] = score
+        provenance = row.get("provenance")
+        title = row.get("title")
+        is_p01_source = ((isinstance(provenance, dict) and provenance.get("source_project") == "P01")
+                         or (isinstance(title, str) and title.startswith("P01:")))
+        if not is_p01_source and isinstance(title, str) and title.strip():
+            item["title"] = title.strip()
+        evidence.append(item)
+    return {"evidence": evidence}
+
 def _gateway_client() -> tuple[str, str, tuple[str, ...]]:
     endpoint = os.getenv("MCP_GATEWAY_URL", "").strip().rstrip("/")
     token = os.getenv("MCP_VOICE_AGENT_API_KEY", "").strip()
@@ -144,7 +165,7 @@ async def stream_voice_reply(request_data: dict[str, Any]) -> AsyncIterator[dict
         conversation_text = "\n".join(f"{role}: {content}" for role, content in conversation[-8:])
         system_prompt = await _get_prompt(
             client, endpoint, token, "customer_service_reply", {
-                "product_context": _redact_personal_data(json.dumps(knowledge, ensure_ascii=False)),
+                "product_context": json.dumps(_knowledge_context_for_prompt(knowledge), ensure_ascii=False),
                 "recent_history": conversation_text,
                 "question": latest_user[:1000],
             },
